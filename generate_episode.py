@@ -25,9 +25,9 @@ TEMP_DIR = OUTPUT_DIR / "tmp"
 PLACEHOLDER_DIR = OUTPUT_DIR / "placeholders"
 GENERATED_IMAGES_DIR = OUTPUT_DIR / "generated_images"
 
-DEFAULT_VOICE = "en-US-ChristopherNeural"
-DEFAULT_RATE = "+6%"
-DEFAULT_PITCH = "-2Hz"
+DEFAULT_VOICE = "en-GB-RyanNeural"
+DEFAULT_RATE = "+1%"
+DEFAULT_PITCH = "-4Hz"
 DEFAULT_GEMINI_MODEL = "gemini-3.6-flash"
 DEFAULT_CF_MODEL = "@cf/black-forest-labs/flux-1-schnell"
 DEFAULT_CF_STEPS = 4
@@ -46,7 +46,7 @@ DEFAULT_STYLE_SUFFIX = (
     "photorealistic, vertical 9:16 composition, no text, no watermarks"
 )
 
-SCENE_PAUSE_SECONDS = 0.16
+SCENE_PAUSE_SECONDS = 0.28
 HOOK_ZOOM_PEAK = 1.18
 STORY_ZOOM_PEAK = 1.13
 
@@ -67,6 +67,8 @@ GEMINI_RETRIES = 3
 PASTED_SCENE_TARGET_WORDS = 95
 SUPPORTED_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 CLEANUP_TEMP_FILES = True
+ENABLE_CAPTIONS = os.environ.get("ENABLE_CAPTIONS", "true").strip().lower() != "false"
+CAPTION_MAX_WORDS = 5
 
 DRAFT_MARKER_PATTERNS = (
     r"\[todo\]",
@@ -908,6 +910,7 @@ async def generate_voice_wav(
 
     concat_list = TEMP_DIR / f"{temp_prefix}_audio_concat.txt"
     write_concat_file(wav_chunks, concat_list)
+    raw_wav = TEMP_DIR / f"{temp_prefix}_raw.wav"
     run_subprocess(
         [
             "ffmpeg",
@@ -920,6 +923,29 @@ async def generate_voice_wav(
             str(concat_list),
             "-c",
             "copy",
+            str(raw_wav),
+        ]
+    )
+    voice_filter = (
+        "highpass=f=80,"
+        "equalizer=f=150:width_type=o:width=1.2:g=2.5,"
+        "acompressor=threshold=-18dB:ratio=3:attack=12:release=140:makeup=2,"
+        "loudnorm=I=-14:TP=-1.5:LRA=11"
+    )
+    run_subprocess(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(raw_wav),
+            "-af",
+            voice_filter,
+            "-ar",
+            str(AUDIO_SAMPLE_RATE),
+            "-ac",
+            str(AUDIO_CHANNELS),
+            "-c:a",
+            "pcm_s16le",
             str(out_wav),
         ]
     )
@@ -945,6 +971,51 @@ def get_media_duration(media_path: Path) -> float:
     return value
 
 
+def _format_srt_time(seconds: float) -> str:
+    ms = max(0, int(round(seconds * 1000.0)))
+    hours = ms // 3_600_000
+    ms %= 3_600_000
+    minutes = ms // 60_000
+    ms %= 60_000
+    secs = ms // 1000
+    millis = ms % 1000
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+
+def build_segment_srt(text: str, duration: float, out_srt: Path) -> Path:
+    words = [w for w in re.split(r"\s+", text.strip()) if w]
+    if not words:
+        out_srt.write_text("", encoding="utf-8")
+        return out_srt
+
+    chunks = [
+        " ".join(words[i : i + CAPTION_MAX_WORDS])
+        for i in range(0, len(words), CAPTION_MAX_WORDS)
+    ]
+    total_weights = sum(max(1, len(c.split())) for c in chunks)
+    cursor = 0.0
+    entries: list[str] = []
+
+    for idx, chunk in enumerate(chunks, start=1):
+        weight = max(1, len(chunk.split()))
+        seg_dur = duration * (weight / total_weights)
+        start_t = cursor
+        end_t = duration if idx == len(chunks) else min(duration, cursor + seg_dur)
+        entries.append(
+            f"{idx}\n{_format_srt_time(start_t)} --> {_format_srt_time(end_t)}\n{chunk}\n"
+        )
+        cursor = end_t
+
+    out_srt.write_text("\n".join(entries), encoding="utf-8")
+    return out_srt
+
+
+def _escape_ffmpeg_subtitles_path(path: Path) -> str:
+    escaped = path.resolve().as_posix()
+    escaped = escaped.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    return escaped
+
+
 def render_scene_clip(
     image_path: Path,
     audio_wav: Path,
@@ -952,6 +1023,7 @@ def render_scene_clip(
     duration: float,
     scene_index: int = 1,
     kind: str = "story",
+    srt_path: Path | None = None,
 ) -> None:
     total_frames = max(2, math.ceil(duration * FPS) + 1)
     denom = max(total_frames - 1, 1)
@@ -1000,9 +1072,17 @@ def render_scene_clip(
         f"zoompan=z='{z_expr}':d={total_frames}:"
         f"x='{x_expr}':y='{y_expr}':"
         f"s={WIDTH}x{HEIGHT}:fps={FPS},"
-        f"{grade},"
-        f"format=yuv420p"
+        f"{grade}"
     )
+    if ENABLE_CAPTIONS and srt_path is not None and srt_path.exists() and srt_path.stat().st_size > 0:
+        sub_path = _escape_ffmpeg_subtitles_path(srt_path)
+        style = (
+            "FontName=DejaVu Sans,FontSize=20,PrimaryColour=&H00FFFFFF,"
+            "OutlineColour=&H00000000,BackColour=&H80000000,BorderStyle=3,"
+            "Outline=2,Shadow=0,Alignment=2,MarginV=240"
+        )
+        vf = f"{vf},subtitles='{sub_path}':force_style='{style}'"
+    vf = f"{vf},format=yuv420p"
 
     run_subprocess(
         [
@@ -1174,7 +1254,17 @@ async def main() -> None:
                 f"Duration cap exceeded at {seg['label']}: {running_seconds / 60:.2f} min"
             )
 
-        render_scene_clip(found_image, wav_path, clip_path, seg_duration, scene_index=idx, kind=seg["kind"])
+        srt_path = TEMP_DIR / f"{prefix}.srt"
+        build_segment_srt(seg["text"], seg_duration, srt_path)
+        render_scene_clip(
+            found_image,
+            wav_path,
+            clip_path,
+            seg_duration,
+            scene_index=idx,
+            kind=seg["kind"],
+            srt_path=srt_path,
+        )
         clips.append(clip_path)
 
         segment_logs.append(
