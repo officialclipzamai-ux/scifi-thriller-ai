@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import inspect
 import json
 import math
 import os
@@ -35,20 +36,20 @@ CF_MAX_PROMPT_CHARS = 2048
 CF_RETRIES = 3
 
 DEFAULT_HOOK_STYLE_SUFFIX = (
-    ", arresting editorial psychology cinema, dramatic low-angle or Dutch-angle framing, "
-    "razor-sharp focal subject, high-contrast warm amber rim light against deep slate shadows, "
-    "subtle 35mm film grain, crisp depth of field, vertical 9:16 composition, no text, no watermarks"
+    ", candid cinematic still, dramatic low-angle framing, clear focal subject, "
+    "warm amber rim light against deep dark shadows, subtle 35mm film grain, "
+    "sharp focus, vertical 9:16 composition, no text, no watermarks"
 )
 
 DEFAULT_STYLE_SUFFIX = (
-    ", high-retention editorial psychology short film, varied camera angles and lens framing, "
-    "warm amber and dark slate contrast, sculptural shadows, subtle film grain, "
+    ", candid cinematic vertical short film still, natural human expressions, "
+    "varied camera angles, warm amber and dark slate contrast, soft film grain, "
     "photorealistic, vertical 9:16 composition, no text, no watermarks"
 )
 
-SCENE_PAUSE_SECONDS = 0.28
-HOOK_ZOOM_PEAK = 1.18
-STORY_ZOOM_PEAK = 1.13
+SCENE_PAUSE_SECONDS = 0.20
+HOOK_ZOOM_PEAK = 1.16
+STORY_ZOOM_PEAK = 1.12
 
 # Duration is unrestricted (None) so scripts and voiceovers can pass 20 minutes.
 MAX_DURATION_SECONDS = None
@@ -63,12 +64,15 @@ AUDIO_CHANNELS = 2
 VIDEO_TRACK_TIMESCALE = 90000
 MAX_TTS_CHARS = 1800
 TTS_RETRIES = 3
-GEMINI_RETRIES = 3
-PASTED_SCENE_TARGET_WORDS = 95
+GEMINI_RETRIES = 4
+PASTED_SCENE_TARGET_WORDS = 55
 SUPPORTED_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 CLEANUP_TEMP_FILES = True
 ENABLE_CAPTIONS = os.environ.get("ENABLE_CAPTIONS", "true").strip().lower() != "false"
 CAPTION_MAX_WORDS = 4
+CAPTION_MAX_CHARS = 28
+CAPTION_PAUSE_BREAK_SECONDS = 0.22
+MAX_SENTENCE_WORDS_STRICT = 24
 
 DRAFT_MARKER_PATTERNS = (
     r"\[todo\]",
@@ -81,6 +85,30 @@ CTA_HINT_PATTERNS = (
     r"\bsubscribe\b",
     r"\bfollow\s+for\b",
     r"\blink\s+in\s+bio\b",
+)
+
+# Catches stiff textbook / AI phrasing so generated scripts stay simple and human.
+AI_STYLE_PATTERNS = (
+    (r"—", "em-dash '—' (use simple commas or periods instead)"),
+    (r";", "semicolon ';' (split into two short sentences)"),
+    (r"\bsub-?conscious(ly)?\b", "'subconscious/subconsciously' (use plain words like 'without even noticing')"),
+    (r"\bpsycholog(y|ical|ically)\b", "'psychology/psychological' (show the feeling instead of naming it)"),
+    (r"\bresponsiveness\b", "'responsiveness' (say 'how fast he replied')"),
+    (r"\bperception\b", "'perception' (say 'how people see you')"),
+    (r"\baccess\s+friction\b|\bfriction\b", "'friction/access friction' (say 'hard to reach' or 'too easy')"),
+    (r"\beffortless(ly)?\b", "'effortless' (say 'easy' or 'no effort')"),
+    (r"\bdissolv(e|es|ed|ing)\b", "'dissolves' (say 'fades' or 'turns into')"),
+    (r"\bintentional(\s+delay|ly)?\b", "'intentional/intentional delay' (say 'on purpose' or 'waited')"),
+    (r"\bregardless\b", "'regardless' (say 'no matter')"),
+    (r"\butiliz(e|es|ed|ing)\b", "'utilize' (say 'use')"),
+    (r"\bfacilitat(e|es|ed|ing)\b", "'facilitate' (say 'help')"),
+    (r"\bfurthermore\b|\bmoreover\b|\bconsequently\b|\bsubsequently\b|\bnevertheless\b", "formal essay word"),
+    (r"\bdelv(e|es|ed|ing)\b|\btapestry\b|\bparadigm\b|\btestament\b|\bmanifest(s|ed|ing)?\b", "AI buzzword"),
+    (r"\bobserve\b", "'observe' (say 'watch' or 'see')"),
+    (r"\bestablished\s+by\b|\benforc(e|es|ed|ing)\b", "heavy phrase ('established by'/'enforce')"),
+    (r"\bassigns?\s+lower\s+value\b|\bpresence\s+had\s+a\s+cost\b", "stiff robotic phrasing"),
+    (r"\bnot\s+(?:to|about|just)\b[^.!?]{2,55},\s*but\b", "AI 'not X, but Y' sentence pattern"),
+    (r"\b(marcus|elena|julian|clara|ethan|lucas|adrian)\b", "overused AI story name"),
 )
 
 EPISODE_RESPONSE_SCHEMA = {
@@ -102,7 +130,9 @@ EPISODE_RESPONSE_SCHEMA = {
             },
         },
         "moral": {"type": "STRING"},
+        "moral_prompt": {"type": "STRING"},
         "cta": {"type": "STRING"},
+        "cta_prompt": {"type": "STRING"},
     },
     "required": ["title", "hook", "story_scenes", "moral", "cta"],
 }
@@ -150,6 +180,23 @@ def find_draft_marker(text: str) -> str | None:
         if match:
             return match.group(0)
     return None
+
+
+def find_style_issues(segments: list[dict]) -> list[str]:
+    issues: list[str] = []
+    for seg in segments:
+        text = seg["text"]
+        label = seg["label"]
+        for pattern, reason in AI_STYLE_PATTERNS:
+            if re.search(pattern, text, flags=re.IGNORECASE):
+                issues.append(f"[{label}] Avoid {reason}.")
+        for sent in re.split(r"(?<=[.!?])\s+", text.strip()):
+            word_count = len(sent.split())
+            if word_count > MAX_SENTENCE_WORDS_STRICT:
+                issues.append(
+                    f"[{label}] Sentence is too long ({word_count} words). Keep sentences short and spoken."
+                )
+    return issues
 
 
 def extract_json_object(raw_text: str) -> dict:
@@ -208,7 +255,7 @@ def split_story_into_scenes(story_text: str) -> list[dict]:
         scenes.append(
             {
                 "image": f"scene_{idx:02d}.jpg",
-                "prompt": f"Moody editorial psychology shot evoking social tension and reflection: {snippet}",
+                "prompt": f"Natural cinematic vertical shot matching this moment: {snippet}",
                 "narration": normalized,
             }
         )
@@ -273,7 +320,7 @@ def parse_custom_script_text(raw_text: str, fallback_title: str = "") -> dict:
         content_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
         sections[label] = text[content_start:content_end].strip()
 
-    title = sections.get("TITLE") or fallback_title.strip() or "Untitled Psychology Episode"
+    title = sections.get("TITLE") or fallback_title.strip() or "Untitled Episode"
     story = sections.get("STORY") or preamble
     if not story:
         raise ValueError("Script check failed: story body is empty.")
@@ -375,33 +422,41 @@ def generate_episode_with_gemini(
 
     if target_minutes.strip():
         pacing_line = (
-            f"Target length guideline: roughly {target_minutes.strip()} minute(s). "
-            "Let the story feel complete and natural—do not rush or pad artificially, "
-            "and it is allowed to pass 20 minutes if the narrative genuinely calls for it."
+            f"Target length: around {target_minutes.strip()} minute(s). "
+            "Keep the pacing natural and complete. Do not rush or pad."
         )
     else:
         pacing_line = (
-            "Length guideline: flexible. Let the story breathe and take whatever natural runtime makes it "
-            "complete, emotionally clear, and human-sounding (short, medium, or even past 20 minutes if needed)."
+            "Target length: flexible. Tell the whole story clearly at a natural pace."
         )
 
     base_prompt = (
-        "You are writing a high-retention, human-sounding psychology and social dynamics narrated short film script "
-        "designed for vertical storytelling (no lip-sync dialogue required).\n\n"
-        f"Concept / Title: {idea}\n"
+        "Write a short spoken video script that sounds like a real person talking honestly to a friend.\n\n"
+        f"Topic / Title: {idea}\n"
         f"{pacing_line}\n\n"
-        "Strict Non-Negotiable Rules:\n"
-        "1. Zero AI cliches, zero throat-clearing, zero boring intros. Start immediately with a razor-sharp 'hook' "
-        "(1-2 punchy sentences that call out a real human blind spot or power dynamic).\n"
-        "2. Provide 'hook_prompt' describing an arresting opening camera angle, lighting contrast, and focal subject (no text).\n"
-        "3. Every single scene in story_scenes must sustain retention—open with a micro-hook or tension shift, vary camera angles "
-        "(close-up, over-the-shoulder, low angle, wide architectural contrast), and avoid filler.\n"
-        "4. Every scene needs: sequential image filename ('scene_01.jpg', 'scene_02.jpg', ...), "
-        "a vivid vertical visual prompt with explicit camera angle/framing (no on-screen text), and narration ending with '.', '!', or '?'.\n"
-        "5. Write a sharp, non-generic 'moral' spoken AFTER the story and BEFORE the CTA.\n"
-        "6. Write a concise, natural 'cta' spoken at the very end, AFTER the moral.\n"
-        "7. No placeholders, no [TODO] notes, no 'subscribe'/'follow for' inside story_scenes or moral.\n"
-        "8. Return strictly valid JSON matching the requested schema."
+        "Writing Rules (follow every single one):\n"
+        "1. Use simple, everyday English that anyone understands the first time they hear it.\n"
+        "   - Good example: 'When you reply in two seconds every time, people stop valuing your time.'\n"
+        "   - Bad example: 'Human perception assigns lower value to things with zero access friction.'\n"
+        "2. Use contractions naturally (you're, don't, it's, won't, he'd, didn't). Write short sentences (mostly 6 to 15 words).\n"
+        "3. Tell a real-feeling everyday moment (work, friends, family, texting, money) using plain, fresh names "
+        "(or talk straight to 'you'). Never use generic AI names like Marcus, Elena, Julian, Clara, Ethan, Lucas, or Adrian.\n"
+        "4. NO heavy grammar, NO textbook terms, NO corporate words, NO AI clichés.\n"
+        "   Never use words like: subconsciously, psychological, responsiveness, perception, friction, effortless, dissolves, "
+        "intentional, regardless, utilize, facilitate, furthermore, moreover, consequently, delve, tapestry, paradigm, "
+        "testament, observe, enforce, established by.\n"
+        "5. NO em-dashes (—), NO semicolons (;), NO hyphens inside normal words (like 'sub-consciously'), "
+        "and NO 'not to X, but to Y' or 'not just X, but Y' phrasing.\n"
+        "6. Keep each story scene short and visual (about 12 to 28 words per scene) so the picture changes smoothly every few seconds.\n"
+        "7. Provide distinct, concrete visual prompts with zero on-screen text for:\n"
+        "   - 'hook_prompt' (opening shot matching the hook line)\n"
+        "   - each scene's 'prompt' (matches exactly what that scene's line talks about; vary camera angles)\n"
+        "   - 'moral_prompt' (quiet, relatable closing shot matching the lesson)\n"
+        "   - 'cta_prompt' (clean final visual shot matching the closing call to action)\n"
+        "8. Order: punchy 'hook' (1 to 2 simple sentences), 'story_scenes' ('scene_01.jpg', 'scene_02.jpg', ...), "
+        "clear plain-English 'moral' AFTER the story, then short natural 'cta' AT THE END.\n"
+        "9. Every narration field must end with '.', '!', or '?'. No placeholders, no [TODO], no 'subscribe'/'follow for' in story_scenes or moral.\n"
+        "10. Return strictly valid JSON matching the requested schema."
     )
 
     client = genai.Client(api_key=api_key)
@@ -428,7 +483,7 @@ def generate_episode_with_gemini(
             episode = extract_json_object(raw_text)
             episode = normalize_generated_scene_filenames(episode)
             episode = apply_episode_defaults(episode, voice_override)
-            validate_episode(episode)
+            validate_episode(episode, strict_style=True)
             return episode
 
         except Exception as exc:
@@ -439,8 +494,11 @@ def generate_episode_with_gemini(
                 ) from exc
 
             if isinstance(exc, (ValueError, json.JSONDecodeError)):
-                feedback = f"Previous draft failed validation with this exact error: {exc}. Fix it completely and return valid JSON."
-                print(f"[Gemini retry {attempt}/{GEMINI_RETRIES}] Validation/JSON issue: {exc}")
+                feedback = (
+                    f"Your previous draft broke these rules: {exc}\n"
+                    "Rewrite it in plain, everyday spoken English with short sentences and return valid JSON."
+                )
+                print(f"[Gemini retry {attempt}/{GEMINI_RETRIES}] Check failed: {exc}")
                 continue
 
             if is_transient_api_error(exc) and attempt < GEMINI_RETRIES:
@@ -451,10 +509,10 @@ def generate_episode_with_gemini(
 
             raise RuntimeError(f"Gemini generation failed: {exc}") from exc
 
-    raise RuntimeError(f"Gemini failed to produce a valid episode after {GEMINI_RETRIES} attempts: {last_error}")
+    raise RuntimeError(f"Gemini failed to produce a valid plain-English episode after {GEMINI_RETRIES} attempts: {last_error}")
 
 
-def validate_episode(episode: dict) -> tuple[list[dict], list[str]]:
+def validate_episode(episode: dict, strict_style: bool = False) -> tuple[list[dict], list[str]]:
     if not isinstance(episode, dict):
         raise ValueError("Episode root must be a JSON object.")
 
@@ -463,7 +521,9 @@ def validate_episode(episode: dict) -> tuple[list[dict], list[str]]:
     hook_prompt = str(episode.get("hook_prompt") or "").strip()
     scenes = episode.get("story_scenes")
     moral = str(episode.get("moral") or "").strip()
+    moral_prompt = str(episode.get("moral_prompt") or "").strip()
     cta = str(episode.get("cta") or "").strip()
+    cta_prompt = str(episode.get("cta_prompt") or "").strip()
 
     if not title:
         raise ValueError("Script check failed: 'title' is missing.")
@@ -485,20 +545,14 @@ def validate_episode(episode: dict) -> tuple[list[dict], list[str]]:
         hook_marker = find_draft_marker(hook)
         if hook_marker:
             raise ValueError(f"Script check failed: 'hook' contains draft marker '{hook_marker}'.")
-        first_img = "scene_01.jpg"
-        if isinstance(scenes, list) and scenes and isinstance(scenes[0], dict):
-            first_img = validate_safe_filename(
-                str(scenes[0].get("image") or "scene_01.jpg"),
-                "story_scenes[1].image",
-            )
         segments.append(
             {
                 "kind": "hook",
                 "label": "hook_00",
                 "text": hook,
-                "image": first_img,
+                "image": "hook_00.jpg",
                 "prompt": hook_prompt
-                or "Extreme close-up dramatic portrait silhouette in warm amber rim light, instant tension",
+                or "Close-up of a person looking down at a buzzing phone screen in a dim room, real candid tension",
             }
         )
 
@@ -541,7 +595,7 @@ def validate_episode(episode: dict) -> tuple[list[dict], list[str]]:
             }
         )
 
-    if len(moral.split()) < 6:
+    if len(moral.split()) < 5:
         raise ValueError("Script check failed: 'moral' is too short to be a clear takeaway.")
     if not has_complete_ending(moral):
         raise ValueError("Script check failed: 'moral' does not end with a complete sentence.")
@@ -560,16 +614,15 @@ def validate_episode(episode: dict) -> tuple[list[dict], list[str]]:
     if moral.lower() == cta.lower():
         raise ValueError("Script check failed: 'moral' and 'cta' must not be identical.")
 
-    last_image = segments[-1]["image"]
-
-    # Strict playback order: Story -> Moral -> CTA
+    # Strict playback order: Hook -> Story -> Moral -> CTA, each with its own image
     segments.append(
         {
             "kind": "moral",
             "label": "moral",
             "text": moral,
-            "image": last_image,
-            "prompt": "Quiet reflective closing shot, dim atmospheric light, slow stillness",
+            "image": "moral.jpg",
+            "prompt": moral_prompt
+            or "Calm medium shot of a person placing their phone face down on a wooden table by a sunlit window",
         }
     )
     segments.append(
@@ -577,10 +630,17 @@ def validate_episode(episode: dict) -> tuple[list[dict], list[str]]:
             "kind": "cta",
             "label": "cta",
             "text": cta,
-            "image": last_image,
-            "prompt": "Minimal dark cinematic screen fading out with faint ambient light",
+            "image": "cta.jpg",
+            "prompt": cta_prompt
+            or "Clean moody wide shot of an empty chair and warm lamp light fading softly at dusk",
         }
     )
+
+    style_issues = find_style_issues(segments)
+    if style_issues:
+        if strict_style:
+            raise ValueError(" | ".join(style_issues[:8]))
+        warnings.extend(style_issues[:5])
 
     rate_str = str(episode.get("voice_rate") or DEFAULT_RATE)
     est_wpm = estimate_wpm(rate_str)
@@ -601,7 +661,7 @@ def validate_episode(episode: dict) -> tuple[list[dict], list[str]]:
 
     print(
         f"[CHECK PASSED] Title='{title}' | Scenes={len(scenes)} | Words={total_words} | "
-        f"Rough Est.={est_seconds / 60:.2f} min | Order=Story -> Moral -> CTA"
+        f"Rough Est.={est_seconds / 60:.2f} min | Order=Hook -> Story -> Moral -> CTA"
     )
     for note in warnings:
         print(f"[NOTICE] {note}")
@@ -832,18 +892,43 @@ def run_subprocess(cmd: list[str]) -> subprocess.CompletedProcess:
     return result
 
 
-async def synthesize_chunk_with_retry(
+async def synthesize_chunk_with_boundaries(
     text: str, out_mp3: Path, voice: str, rate: str, pitch: str
-) -> None:
+) -> list[dict]:
+    supports_boundary = "boundary" in inspect.signature(edge_tts.Communicate.__init__).parameters
     last_error: Exception | None = None
+
     for attempt in range(1, TTS_RETRIES + 1):
         try:
             if out_mp3.exists():
                 out_mp3.unlink()
-            communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
-            await communicate.save(str(out_mp3))
+
+            kwargs = {"text": text, "voice": voice, "rate": rate, "pitch": pitch}
+            if supports_boundary:
+                kwargs["boundary"] = "WordBoundary"
+            communicate = edge_tts.Communicate(**kwargs)
+
+            boundaries: list[dict] = []
+            with open(out_mp3, "wb") as audio_file:
+                async for chunk in communicate.stream():
+                    ctype = chunk.get("type")
+                    if ctype == "audio":
+                        audio_file.write(chunk["data"])
+                    elif ctype == "WordBoundary":
+                        word_text = str(chunk.get("text") or "").strip()
+                        if word_text:
+                            start_s = float(chunk["offset"]) / 10_000_000.0
+                            dur_s = float(chunk["duration"]) / 10_000_000.0
+                            boundaries.append(
+                                {
+                                    "text": word_text,
+                                    "start": max(0.0, start_s),
+                                    "end": max(start_s + 0.04, start_s + dur_s),
+                                }
+                            )
+
             if out_mp3.exists() and out_mp3.stat().st_size > 0:
-                return
+                return boundaries
             raise RuntimeError("TTS returned an empty audio file.")
         except Exception as exc:
             last_error = exc
@@ -853,35 +938,108 @@ async def synthesize_chunk_with_retry(
                 wait_seconds = 2 ** attempt
                 print(f"[TTS retry {attempt}/{TTS_RETRIES}] {exc} -> waiting {wait_seconds}s")
                 await asyncio.sleep(wait_seconds)
+
     raise RuntimeError(f"TTS failed after {TTS_RETRIES} attempts: {last_error}")
+
+
+def _norm_token(token: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", token.lower())
+
+
+def align_words_with_punctuation(
+    original_text: str, word_events: list[dict], max_duration: float
+) -> list[dict]:
+    tokens = [t for t in re.split(r"\s+", original_text.strip()) if t]
+    if not tokens or not word_events:
+        return []
+
+    aligned: list[dict | None] = [None] * len(tokens)
+    ev_idx = 0
+    n_events = len(word_events)
+
+    for t_idx, tok in enumerate(tokens):
+        norm_tok = _norm_token(tok)
+        if not norm_tok:
+            continue
+
+        matched_start = None
+        matched_end = None
+        for step in range(min(4, n_events - ev_idx)):
+            ev = word_events[ev_idx + step]
+            norm_ev = _norm_token(ev["text"])
+            if not norm_ev:
+                continue
+            if norm_ev == norm_tok:
+                matched_start = ev["start"]
+                matched_end = ev["end"]
+                ev_idx = ev_idx + step + 1
+                break
+            if norm_tok.startswith(norm_ev) and ev_idx + step + 1 < n_events:
+                combined = norm_ev
+                end_pos = ev_idx + step
+                while len(combined) < len(norm_tok) and end_pos + 1 < n_events:
+                    next_ev = _norm_token(word_events[end_pos + 1]["text"])
+                    if next_ev and norm_tok.startswith(combined + next_ev):
+                        combined += next_ev
+                        end_pos += 1
+                    else:
+                        break
+                if combined == norm_tok:
+                    matched_start = ev["start"]
+                    matched_end = word_events[end_pos]["end"]
+                    ev_idx = end_pos + 1
+                    break
+
+        if matched_start is not None and matched_end is not None:
+            aligned[t_idx] = {
+                "text": tok,
+                "start": max(0.0, min(max_duration, matched_start)),
+                "end": max(0.0, min(max_duration, matched_end)),
+            }
+
+    matched_count = sum(1 for item in aligned if item is not None)
+    if matched_count < max(1, int(len(tokens) * 0.4)):
+        return []
+
+    results: list[dict] = []
+    i = 0
+    while i < len(tokens):
+        if aligned[i] is not None:
+            results.append(aligned[i])  # type: ignore[arg-type]
+            i += 1
+            continue
+        j = i
+        while j < len(tokens) and aligned[j] is None:
+            j += 1
+        prev_end = results[-1]["end"] if results else 0.0
+        next_start = aligned[j]["start"] if j < len(tokens) else max_duration  # type: ignore[index]
+        span = max(0.06 * (j - i), next_start - prev_end)
+        weights = [max(1, len(_norm_token(tokens[k]))) for k in range(i, j)]
+        total_w = sum(weights)
+        cursor = prev_end
+        for offset_idx, k in enumerate(range(i, j)):
+            part = span * (weights[offset_idx] / total_w)
+            end_t = next_start if (j < len(tokens) and offset_idx == j - i - 1) else cursor + part
+            end_t = min(max_duration, max(cursor + 0.04, end_t))
+            results.append({"text": tokens[k], "start": cursor, "end": end_t})
+            cursor = end_t
+        i = j
+
+    for idx in range(len(results)):
+        if idx > 0 and results[idx]["start"] < results[idx - 1]["start"]:
+            results[idx]["start"] = results[idx - 1]["end"]
+        results[idx]["start"] = min(max_duration, max(0.0, results[idx]["start"]))
+        results[idx]["end"] = min(max_duration, max(results[idx]["start"] + 0.04, results[idx]["end"]))
+    return results
 
 
 async def generate_voice_wav(
     text: str, out_wav: Path, voice: str, rate: str, pitch: str, temp_prefix: str
-) -> Path:
+) -> tuple[Path, list[dict]]:
     chunks = split_text_into_chunks(text, MAX_TTS_CHARS)
     wav_chunks: list[Path] = []
-
-    for c_idx, chunk in enumerate(chunks, start=1):
-        mp3_path = TEMP_DIR / f"{temp_prefix}_c{c_idx:03d}.mp3"
-        chunk_wav = TEMP_DIR / f"{temp_prefix}_c{c_idx:03d}.wav"
-        await synthesize_chunk_with_retry(chunk, mp3_path, voice, rate, pitch)
-        run_subprocess(
-            [
-                "ffmpeg",
-                "-y",
-                "-i",
-                str(mp3_path),
-                "-ar",
-                str(AUDIO_SAMPLE_RATE),
-                "-ac",
-                str(AUDIO_CHANNELS),
-                "-c:a",
-                "pcm_s16le",
-                str(chunk_wav),
-            ]
-        )
-        wav_chunks.append(chunk_wav)
+    aligned_events: list[dict] = []
+    running_offset = 0.0
 
     pad_wav = TEMP_DIR / f"{temp_prefix}_pad.wav"
     run_subprocess(
@@ -899,14 +1057,40 @@ async def generate_voice_wav(
             str(pad_wav),
         ]
     )
-    padded_chunks: list[Path] = []
-    for w_path in wav_chunks:
-        padded_chunks.append(w_path)
-        padded_chunks.append(pad_wav)
-    wav_chunks = padded_chunks
-    if False and len(wav_chunks) == 1:
-        shutil.move(str(wav_chunks[0]), str(out_wav))
-        return out_wav
+
+    for c_idx, chunk in enumerate(chunks, start=1):
+        mp3_path = TEMP_DIR / f"{temp_prefix}_c{c_idx:03d}.mp3"
+        chunk_wav = TEMP_DIR / f"{temp_prefix}_c{c_idx:03d}.wav"
+        raw_boundaries = await synthesize_chunk_with_boundaries(chunk, mp3_path, voice, rate, pitch)
+        run_subprocess(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(mp3_path),
+                "-ar",
+                str(AUDIO_SAMPLE_RATE),
+                "-ac",
+                str(AUDIO_CHANNELS),
+                "-c:a",
+                "pcm_s16le",
+                str(chunk_wav),
+            ]
+        )
+        chunk_dur = get_media_duration(chunk_wav)
+        chunk_aligned = align_words_with_punctuation(chunk, raw_boundaries, chunk_dur)
+        for item in chunk_aligned:
+            aligned_events.append(
+                {
+                    "text": item["text"],
+                    "start": running_offset + item["start"],
+                    "end": running_offset + item["end"],
+                }
+            )
+
+        wav_chunks.append(chunk_wav)
+        wav_chunks.append(pad_wav)
+        running_offset += chunk_dur + SCENE_PAUSE_SECONDS
 
     concat_list = TEMP_DIR / f"{temp_prefix}_audio_concat.txt"
     write_concat_file(wav_chunks, concat_list)
@@ -949,7 +1133,7 @@ async def generate_voice_wav(
             str(out_wav),
         ]
     )
-    return out_wav
+    return out_wav, aligned_events
 
 
 def get_media_duration(media_path: Path) -> float:
@@ -986,31 +1170,106 @@ def _escape_ass_text(text: str) -> str:
     return text.replace("\\", "").replace("{", "(").replace("}", ")")
 
 
-def build_segment_ass(text: str, duration: float, out_ass: Path) -> Path:
+def _estimate_word_events(text: str, duration: float) -> list[dict]:
     words = [w for w in re.split(r"\s+", text.strip()) if w]
     if not words:
+        return []
+    speech_dur = max(0.25, duration - SCENE_PAUSE_SECONDS)
+
+    weights: list[float] = []
+    for w in words:
+        letters = len(_norm_token(w))
+        pause_bonus = 0.0
+        if w.endswith((".", "!", "?")):
+            pause_bonus = 4.0
+        elif w.endswith((",", ";", ":")):
+            pause_bonus = 2.0
+        weights.append(max(2.0, float(letters) + 1.5) + pause_bonus)
+
+    total_w = sum(weights)
+    cursor = 0.0
+    events: list[dict] = []
+    for idx, (w, wt) in enumerate(zip(words, weights)):
+        seg = speech_dur * (wt / total_w)
+        end_t = speech_dur if idx == len(words) - 1 else min(speech_dur, cursor + seg)
+        # Keep the spoken part tighter than the trailing punctuation pause
+        speak_trim = 0.14 if w.endswith((".", "!", "?")) else (0.07 if w.endswith((",", ";", ":")) else 0.0)
+        events.append(
+            {
+                "text": w,
+                "start": cursor,
+                "end": max(cursor + 0.08, end_t - speak_trim),
+            }
+        )
+        cursor = end_t
+    return events
+
+
+def _group_words_into_cues(word_events: list[dict]) -> list[list[dict]]:
+    cues: list[list[dict]] = []
+    current: list[dict] = []
+    current_len = 0
+
+    for item in word_events:
+        tok = item["text"]
+        if current:
+            prev = current[-1]
+            gap = item["start"] - prev["end"]
+            proj_len = current_len + 1 + len(tok)
+            ends_sentence = prev["text"].rstrip("\"'”’)]").endswith((".", "!", "?"))
+            ends_clause = prev["text"].rstrip("\"'”’)]").endswith((",", ";", ":"))
+            if (
+                ends_sentence
+                or (ends_clause and len(current) >= 2)
+                or gap >= CAPTION_PAUSE_BREAK_SECONDS
+                or len(current) >= CAPTION_MAX_WORDS
+                or proj_len > CAPTION_MAX_CHARS
+            ):
+                cues.append(current)
+                current = []
+                current_len = 0
+
+        current.append(item)
+        current_len = len(tok) if current_len == 0 else current_len + 1 + len(tok)
+
+    if current:
+        cues.append(current)
+    return cues
+
+
+def build_segment_ass(
+    text: str,
+    duration: float,
+    out_ass: Path,
+    word_events: list[dict] | None = None,
+) -> Path:
+    usable_events = word_events if word_events else _estimate_word_events(text, duration)
+    if not usable_events:
         out_ass.write_text("", encoding="utf-8")
         return out_ass
 
-    chunks = [
-        " ".join(words[i : i + CAPTION_MAX_WORDS])
-        for i in range(0, len(words), CAPTION_MAX_WORDS)
-    ]
-    total_weights = sum(max(1, len(c.split())) for c in chunks)
-    cursor = 0.0
+    cues = _group_words_into_cues(usable_events)
     events: list[str] = []
 
-    for idx, chunk in enumerate(chunks, start=1):
-        weight = max(1, len(chunk.split()))
-        seg_dur = duration * (weight / total_weights)
-        start_t = cursor
-        end_t = duration if idx == len(chunks) else min(duration, cursor + seg_dur)
-        safe_line = _escape_ass_text(chunk)
+    for idx, cue in enumerate(cues):
+        start_t = max(0.0, cue[0]["start"] - 0.02)
+        natural_end = cue[-1]["end"]
+        if idx + 1 < len(cues):
+            next_start = max(start_t + 0.12, cues[idx + 1][0]["start"] - 0.02)
+            # Bridge tiny inter-word gaps cleanly so captions do not flicker
+            if next_start - natural_end < 0.16:
+                end_t = next_start
+            else:
+                end_t = min(next_start, natural_end + 0.06)
+        else:
+            end_t = min(duration, natural_end + 0.08)
+
+        end_t = max(start_t + 0.12, end_t)
+        line_text = _escape_ass_text(" ".join(item["text"] for item in cue))
         events.append(
             f"Dialogue: 0,{_format_ass_time(start_t)},{_format_ass_time(end_t)},"
-            f"Caption,,95,95,190,,{safe_line}"
+            f"Caption,,95,95,190,,{line_text}"
         )
-        cursor = end_t
 
     header = (
         "[Script Info]\n"
@@ -1075,11 +1334,11 @@ def render_scene_clip(
             x_expr = "trunc(iw*0.82 - iw/zoom - on*0.6)"
             y_expr = "trunc(ih*0.28)"
         elif pattern == 2:
-            z_expr = f"max({STORY_ZOOM_PEAK}-on*0.09,1.03)"
+            z_expr = f"max({STORY_ZOOM_PEAK}-on*{0.09 / denom:.10f},1.03)"
             x_expr = "trunc(iw/2-(iw/zoom/2) + cos(on*0.05)*22)"
             y_expr = "trunc(ih*0.55 - ih/zoom/2)"
         else:
-            z_expr = f"min(1.0+on*0.12/{denom:.10f},1.12)"
+            z_expr = f"min(1.0+on*{0.12 / denom:.10f},1.12)"
             x_expr = "trunc(iw/2-(iw/zoom/2))"
             y_expr = "trunc(ih*0.72 - ih/zoom)"
 
@@ -1182,10 +1441,10 @@ def export_outputs(
         "",
     ]
     for item in segment_logs:
-        if item["kind"] == "story":
-            lines.append(f"[{item['label']}] Upload as: assets/{item['expected_image']}")
-            lines.append(f"{item['prompt']}{style_suffix}")
-            lines.append("")
+        active_suffix = DEFAULT_HOOK_STYLE_SUFFIX if item["kind"] == "hook" else style_suffix
+        lines.append(f"[{item['label']}] Upload as: assets/{item['expected_image']}")
+        lines.append(f"{item['prompt']}{active_suffix}")
+        lines.append("")
     prompts_path.write_text("\n".join(lines), encoding="utf-8")
 
     report = {
@@ -1214,7 +1473,7 @@ def export_outputs(
 async def main() -> None:
     check_ffmpeg_tools()
     episode, mode = load_episode_from_mode()
-    segments, warnings = validate_episode(episode)
+    segments, warnings = validate_episode(episode, strict_style=False)
 
     voice = str(episode["voice"])
     rate = str(episode["voice_rate"])
@@ -1248,7 +1507,11 @@ async def main() -> None:
         elif found_image is None:
             gen_path = GENERATED_IMAGES_DIR / f"{Path(seg['image']).stem}.jpg"
             active_suffix = DEFAULT_HOOK_STYLE_SUFFIX if seg["kind"] == "hook" else style_suffix
-            full_prompt = f"{seg['prompt']}{active_suffix}" if seg["prompt"] else f"Moody editorial psychology scene{active_suffix}"
+            full_prompt = (
+                f"{seg['prompt']}{active_suffix}"
+                if seg["prompt"]
+                else f"Natural candid cinematic scene{active_suffix}"
+            )
             if generate_image_cloudflare(full_prompt, gen_path):
                 found_image = gen_path
                 generated_cache[seg["image"]] = gen_path
@@ -1262,7 +1525,7 @@ async def main() -> None:
         else:
             print(f"[{seg['label']}] Using uploaded asset: {found_image.name}")
 
-        await generate_voice_wav(seg["text"], wav_path, voice, rate, pitch, prefix)
+        _, word_events = await generate_voice_wav(seg["text"], wav_path, voice, rate, pitch, prefix)
         seg_duration = get_media_duration(wav_path)
         running_seconds += seg_duration
 
@@ -1272,7 +1535,7 @@ async def main() -> None:
             )
 
         ass_path = TEMP_DIR / f"{prefix}.ass"
-        build_segment_ass(seg["text"], seg_duration, ass_path)
+        build_segment_ass(seg["text"], seg_duration, ass_path, word_events=word_events)
         render_scene_clip(
             found_image,
             wav_path,
@@ -1284,18 +1547,21 @@ async def main() -> None:
         )
         clips.append(clip_path)
 
+        sync_mode = "word_boundary" if word_events else "estimated_fallback"
         segment_logs.append(
             {
                 "label": seg["label"],
                 "kind": seg["kind"],
                 "expected_image": seg["image"],
                 "image_source": image_source,
+                "caption_sync": sync_mode,
                 "prompt": seg["prompt"],
                 "duration_seconds": round(seg_duration, 2),
             }
         )
         print(
-            f"[{seg['label']}] Rendered ({seg_duration:.1f}s) | Source: {image_source} | Running total: {running_seconds / 60:.2f} min"
+            f"[{seg['label']}] Rendered ({seg_duration:.1f}s) | Source: {image_source} | "
+            f"Captions: {sync_mode} | Running total: {running_seconds / 60:.2f} min"
         )
 
     final_output = OUTPUT_DIR / "final_episode.mp4"
