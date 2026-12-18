@@ -68,7 +68,7 @@ PASTED_SCENE_TARGET_WORDS = 95
 SUPPORTED_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 CLEANUP_TEMP_FILES = True
 ENABLE_CAPTIONS = os.environ.get("ENABLE_CAPTIONS", "true").strip().lower() != "false"
-CAPTION_MAX_WORDS = 5
+CAPTION_MAX_WORDS = 4
 
 DRAFT_MARKER_PATTERNS = (
     r"\[todo\]",
@@ -971,22 +971,26 @@ def get_media_duration(media_path: Path) -> float:
     return value
 
 
-def _format_srt_time(seconds: float) -> str:
-    ms = max(0, int(round(seconds * 1000.0)))
-    hours = ms // 3_600_000
-    ms %= 3_600_000
-    minutes = ms // 60_000
-    ms %= 60_000
-    secs = ms // 1000
-    millis = ms % 1000
-    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+def _format_ass_time(seconds: float) -> str:
+    cs = max(0, int(round(seconds * 100.0)))
+    hours = cs // 360_000
+    cs %= 360_000
+    minutes = cs // 6000
+    cs %= 6000
+    secs = cs // 100
+    centis = cs % 100
+    return f"{hours}:{minutes:02d}:{secs:02d}.{centis:02d}"
 
 
-def build_segment_srt(text: str, duration: float, out_srt: Path) -> Path:
+def _escape_ass_text(text: str) -> str:
+    return text.replace("\\", "").replace("{", "(").replace("}", ")")
+
+
+def build_segment_ass(text: str, duration: float, out_ass: Path) -> Path:
     words = [w for w in re.split(r"\s+", text.strip()) if w]
     if not words:
-        out_srt.write_text("", encoding="utf-8")
-        return out_srt
+        out_ass.write_text("", encoding="utf-8")
+        return out_ass
 
     chunks = [
         " ".join(words[i : i + CAPTION_MAX_WORDS])
@@ -994,20 +998,38 @@ def build_segment_srt(text: str, duration: float, out_srt: Path) -> Path:
     ]
     total_weights = sum(max(1, len(c.split())) for c in chunks)
     cursor = 0.0
-    entries: list[str] = []
+    events: list[str] = []
 
     for idx, chunk in enumerate(chunks, start=1):
         weight = max(1, len(chunk.split()))
         seg_dur = duration * (weight / total_weights)
         start_t = cursor
         end_t = duration if idx == len(chunks) else min(duration, cursor + seg_dur)
-        entries.append(
-            f"{idx}\n{_format_srt_time(start_t)} --> {_format_srt_time(end_t)}\n{chunk}\n"
+        safe_line = _escape_ass_text(chunk)
+        events.append(
+            f"Dialogue: 0,{_format_ass_time(start_t)},{_format_ass_time(end_t)},"
+            f"Caption,,95,95,190,,{safe_line}"
         )
         cursor = end_t
 
-    out_srt.write_text("\n".join(entries), encoding="utf-8")
-    return out_srt
+    header = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        f"PlayResX: {WIDTH}\n"
+        f"PlayResY: {HEIGHT}\n"
+        "WrapStyle: 0\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+        "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Caption,DejaVu Sans,42,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,"
+        "-1,0,0,0,100,100,0,0,1,2.5,1.5,2,95,95,190,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    out_ass.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+    return out_ass
 
 
 def _escape_ffmpeg_subtitles_path(path: Path) -> str:
@@ -1023,7 +1045,7 @@ def render_scene_clip(
     duration: float,
     scene_index: int = 1,
     kind: str = "story",
-    srt_path: Path | None = None,
+    ass_path: Path | None = None,
 ) -> None:
     total_frames = max(2, math.ceil(duration * FPS) + 1)
     denom = max(total_frames - 1, 1)
@@ -1074,14 +1096,9 @@ def render_scene_clip(
         f"s={WIDTH}x{HEIGHT}:fps={FPS},"
         f"{grade}"
     )
-    if ENABLE_CAPTIONS and srt_path is not None and srt_path.exists() and srt_path.stat().st_size > 0:
-        sub_path = _escape_ffmpeg_subtitles_path(srt_path)
-        style = (
-            "FontName=DejaVu Sans,FontSize=20,PrimaryColour=&H00FFFFFF,"
-            "OutlineColour=&H00000000,BackColour=&H80000000,BorderStyle=3,"
-            "Outline=2,Shadow=0,Alignment=2,MarginV=240"
-        )
-        vf = f"{vf},subtitles='{sub_path}':force_style='{style}'"
+    if ENABLE_CAPTIONS and ass_path is not None and ass_path.exists() and ass_path.stat().st_size > 0:
+        sub_path = _escape_ffmpeg_subtitles_path(ass_path)
+        vf = f"{vf},ass='{sub_path}'"
     vf = f"{vf},format=yuv420p"
 
     run_subprocess(
@@ -1254,8 +1271,8 @@ async def main() -> None:
                 f"Duration cap exceeded at {seg['label']}: {running_seconds / 60:.2f} min"
             )
 
-        srt_path = TEMP_DIR / f"{prefix}.srt"
-        build_segment_srt(seg["text"], seg_duration, srt_path)
+        ass_path = TEMP_DIR / f"{prefix}.ass"
+        build_segment_ass(seg["text"], seg_duration, ass_path)
         render_scene_clip(
             found_image,
             wav_path,
@@ -1263,7 +1280,7 @@ async def main() -> None:
             seg_duration,
             scene_index=idx,
             kind=seg["kind"],
-            srt_path=srt_path,
+            ass_path=ass_path,
         )
         clips.append(clip_path)
 
