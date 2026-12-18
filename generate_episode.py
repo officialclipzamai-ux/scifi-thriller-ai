@@ -60,7 +60,7 @@ SUPPORTED_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 CLEANUP_TEMP_FILES = True
 
 DRAFT_MARKER_PATTERNS = (
-    r"[todo]",
+    r"\[todo\]",
     r"\[insert[^\]]*\]",
     r"\bTBD\b",
     r"<placeholder[^>]*>",
@@ -532,7 +532,7 @@ def validate_episode(episode: dict) -> tuple[list[dict], list[str]]:
     )
     segments.append(
         {
-              "kind": "cta",
+            "kind": "cta",
             "label": "cta",
             "text": cta,
             "image": last_image,
@@ -863,7 +863,9 @@ async def generate_voice_wav(
         ]
     )
     return out_wav
-  def get_media_duration(media_path: Path) -> float:
+
+
+def get_media_duration(media_path: Path) -> float:
     result = run_subprocess(
         [
             "ffprobe",
@@ -1104,4 +1106,3 @@ if __name__ == "__main__":
     except Exception as exc:
         print(f"\nERROR: {exc}", file=sys.stderr)
         sys.exit(1)
-          
