@@ -1,0 +1,101 @@
+name: Render Sci-Fi Episode
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "How to load the script"
+        type: choice
+        required: true
+        default: "idea"
+        options:
+          - idea
+          - paste_script
+          - custom_script_file
+          - use_episode_json
+      movie_idea:
+        description: "Movie title or idea (required for idea mode; optional title for pasted script)"
+        type: string
+        required: false
+      pasted_script:
+        description: "Short paste box (<65,535 chars total); include TITLE:/STORY:/MORAL:/CTA: or JSON"
+        type: string
+        required: false
+      target_minutes:
+        description: "Optional pacing target for idea mode (e.g. 4, 12, 22; blank = flexible)"
+        type: string
+        required: false
+      voice:
+        description: "Optional edge-tts voice name (blank uses en-US-ChristopherNeural / episode.json)"
+        type: string
+        required: false
+      auto_images:
+        description: "Auto-generate scene images with Cloudflare Workers AI"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install Python dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+
+      - name: Syntax check Python script
+        run: python -m py_compile generate_episode.py
+
+      - name: Validate episode JSON
+        run: python -c "import json; json.load(open('episode.json', encoding='utf-8')); print('episode.json OK')"
+
+      - name: Generate episode video
+        env:
+          MODE: ${{ inputs.mode }}
+          MOVIE_IDEA: ${{ inputs.movie_idea }}
+          PASTED_SCRIPT: ${{ inputs.pasted_script }}
+          TARGET_MINUTES: ${{ inputs.target_minutes }}
+          VOICE_OVERRIDE: ${{ inputs.voice }}
+          AUTO_IMAGES: ${{ inputs.auto_images }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.6-flash' }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: python generate_episode.py
+
+      - name: Upload final MP4 (unzipped)
+        uses: actions/upload-artifact@v7
+        with:
+          path: output/final_episode.mp4
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload script, prompts, images, and report
+        uses: actions/upload-artifact@v7
+        with:
+          name: episode-script-and-prompts
+          path: |
+            output/generated_episode.json
+            output/prompts.txt
+            output/episode_report.json
+            output/generated_images/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: warn
+          
