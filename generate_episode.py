@@ -38,13 +38,15 @@ CF_RETRIES = 3
 DEFAULT_HOOK_STYLE_SUFFIX = (
     ", candid cinematic still, dramatic low-angle framing, clear focal subject, "
     "warm amber rim light against deep dark shadows, subtle 35mm film grain, "
-    "sharp focus, vertical 9:16 composition, no text, no watermarks"
+    "sharp focus, vertical 9:16 composition, no readable text, no gibberish writing, "
+    "no blank white screens, phones angled away from camera, no watermarks"
 )
 
 DEFAULT_STYLE_SUFFIX = (
     ", candid cinematic vertical short film still, natural human expressions, "
     "varied camera angles, warm amber and dark slate contrast, soft film grain, "
-    "photorealistic, vertical 9:16 composition, no text, no watermarks"
+    "photorealistic, vertical 9:16 composition, no readable text, no gibberish writing, "
+    "no blank white screens, phones and laptops angled away from camera, no watermarks"
 )
 
 SCENE_PAUSE_SECONDS = 0.20
@@ -72,6 +74,7 @@ ENABLE_CAPTIONS = os.environ.get("ENABLE_CAPTIONS", "true").strip().lower() != "
 CAPTION_MAX_WORDS = 4
 CAPTION_MAX_CHARS = 28
 CAPTION_PAUSE_BREAK_SECONDS = 0.22
+CAPTION_MARGIN_V = 340
 MAX_SENTENCE_WORDS_STRICT = 24
 
 DRAFT_MARKER_PATTERNS = (
@@ -115,6 +118,7 @@ EPISODE_RESPONSE_SCHEMA = {
     "type": "OBJECT",
     "properties": {
         "title": {"type": "STRING"},
+        "character_description": {"type": "STRING"},
         "hook": {"type": "STRING"},
         "hook_prompt": {"type": "STRING"},
         "story_scenes": {
@@ -448,15 +452,19 @@ def generate_episode_with_gemini(
         "5. NO em-dashes (—), NO semicolons (;), NO hyphens inside normal words (like 'sub-consciously'), "
         "and NO 'not to X, but to Y' or 'not just X, but Y' phrasing.\n"
         "6. Keep each story scene short and visual (about 12 to 28 words per scene) so the picture changes smoothly every few seconds.\n"
-        "7. Provide distinct, concrete visual prompts with zero on-screen text for:\n"
+        "7. If the story follows one main person, provide 'character_description' with exact consistent details "
+        "(age, gender, hair, facial hair, clothing, e.g. 'a 28-year-old Black man with short faded hair and a dark olive hoodie'). "
+        "Keep every visual prompt matching that exact same person and outfit so they never swap mid-video.\n"
+        "8. Provide distinct, concrete visual prompts with zero on-screen text for:\n"
         "   - 'hook_prompt' (opening shot matching the hook line)\n"
-        "   - each scene's 'prompt' (matches exactly what that scene's line talks about; vary camera angles)\n"
+        "   - each scene's 'prompt' (matches the exact action and emotion; keep phone/laptop screens turned away from camera, "
+        "never describe readable text or blank glowing screens, never put phones on food plates)\n"
         "   - 'moral_prompt' (quiet, relatable closing shot matching the lesson)\n"
-        "   - 'cta_prompt' (clean final visual shot matching the closing call to action)\n"
-        "8. Order: punchy 'hook' (1 to 2 simple sentences), 'story_scenes' ('scene_01.jpg', 'scene_02.jpg', ...), "
+        "   - 'cta_prompt' (clean final shot matching the CTA; if CTA says to put the phone away, show it face-down or absent)\n"
+        "9. Order: punchy 'hook' (1 to 2 simple sentences), 'story_scenes' ('scene_01.jpg', 'scene_02.jpg', ...), "
         "clear plain-English 'moral' AFTER the story, then short natural 'cta' AT THE END.\n"
-        "9. Every narration field must end with '.', '!', or '?'. No placeholders, no [TODO], no 'subscribe'/'follow for' in story_scenes or moral.\n"
-        "10. Return strictly valid JSON matching the requested schema."
+        "10. Every narration field must end with '.', '!', or '?'. No placeholders, no [TODO], no 'subscribe'/'follow for' in story_scenes or moral.\n"
+        "11. Return strictly valid JSON matching the requested schema."
     )
 
     client = genai.Client(api_key=api_key)
@@ -1268,7 +1276,7 @@ def build_segment_ass(
         line_text = _escape_ass_text(" ".join(item["text"] for item in cue))
         events.append(
             f"Dialogue: 0,{_format_ass_time(start_t)},{_format_ass_time(end_t)},"
-            f"Caption,,95,95,190,,{line_text}"
+            f"Caption,,95,95,{CAPTION_MARGIN_V},,{line_text}"
         )
 
     header = (
@@ -1283,7 +1291,7 @@ def build_segment_ass(
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
         "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
         "Style: Caption,DejaVu Sans,42,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,"
-        "-1,0,0,0,100,100,0,0,1,2.5,1.5,2,95,95,190,1\n\n"
+        f"-1,0,0,0,100,100,0,0,1,2.5,1.5,2,95,95,{CAPTION_MARGIN_V},1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
@@ -1507,10 +1515,12 @@ async def main() -> None:
         elif found_image is None:
             gen_path = GENERATED_IMAGES_DIR / f"{Path(seg['image']).stem}.jpg"
             active_suffix = DEFAULT_HOOK_STYLE_SUFFIX if seg["kind"] == "hook" else style_suffix
+            char_desc = str(episode.get("character_description") or "").strip()
+            char_prefix = f"Consistent main character across all scenes: {char_desc}. " if char_desc else ""
             full_prompt = (
-                f"{seg['prompt']}{active_suffix}"
+                f"{char_prefix}{seg['prompt']}{active_suffix}"
                 if seg["prompt"]
-                else f"Natural candid cinematic scene{active_suffix}"
+                else f"{char_prefix}Natural candid cinematic scene{active_suffix}"
             )
             if generate_image_cloudflare(full_prompt, gen_path):
                 found_image = gen_path
