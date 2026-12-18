@@ -26,19 +26,29 @@ PLACEHOLDER_DIR = OUTPUT_DIR / "placeholders"
 GENERATED_IMAGES_DIR = OUTPUT_DIR / "generated_images"
 
 DEFAULT_VOICE = "en-US-ChristopherNeural"
-DEFAULT_RATE = "-6%"
-DEFAULT_PITCH = "-3Hz"
+DEFAULT_RATE = "+6%"
+DEFAULT_PITCH = "-2Hz"
 DEFAULT_GEMINI_MODEL = "gemini-3.6-flash"
 DEFAULT_CF_MODEL = "@cf/black-forest-labs/flux-1-schnell"
 DEFAULT_CF_STEPS = 4
 CF_MAX_PROMPT_CHARS = 2048
 CF_RETRIES = 3
 
+DEFAULT_HOOK_STYLE_SUFFIX = (
+    ", arresting editorial psychology cinema, dramatic low-angle or Dutch-angle framing, "
+    "razor-sharp focal subject, high-contrast warm amber rim light against deep slate shadows, "
+    "subtle 35mm film grain, crisp depth of field, vertical 9:16 composition, no text, no watermarks"
+)
+
 DEFAULT_STYLE_SUFFIX = (
-    ", moody editorial psychology short film, 35mm lens, warm amber and dark slate contrast, "
-    "soft shadows, subtle film grain, quiet architectural framing, solitary human silhouette, "
+    ", high-retention editorial psychology short film, varied camera angles and lens framing, "
+    "warm amber and dark slate contrast, sculptural shadows, subtle film grain, "
     "photorealistic, vertical 9:16 composition, no text, no watermarks"
 )
+
+SCENE_PAUSE_SECONDS = 0.16
+HOOK_ZOOM_PEAK = 1.18
+STORY_ZOOM_PEAK = 1.13
 
 # Duration is unrestricted (None) so scripts and voiceovers can pass 20 minutes.
 MAX_DURATION_SECONDS = None
@@ -75,6 +85,8 @@ EPISODE_RESPONSE_SCHEMA = {
     "type": "OBJECT",
     "properties": {
         "title": {"type": "STRING"},
+        "hook": {"type": "STRING"},
+        "hook_prompt": {"type": "STRING"},
         "story_scenes": {
             "type": "ARRAY",
             "items": {
@@ -90,7 +102,7 @@ EPISODE_RESPONSE_SCHEMA = {
         "moral": {"type": "STRING"},
         "cta": {"type": "STRING"},
     },
-    "required": ["title", "story_scenes", "moral", "cta"],
+    "required": ["title", "hook", "story_scenes", "moral", "cta"],
 }
 
 
@@ -372,20 +384,22 @@ def generate_episode_with_gemini(
         )
 
     base_prompt = (
-        "You are writing a complete, human-sounding psychology and social dynamics narrated short film script "
+        "You are writing a high-retention, human-sounding psychology and social dynamics narrated short film script "
         "designed for vertical storytelling (no lip-sync dialogue required).\n\n"
         f"Concept / Title: {idea}\n"
         f"{pacing_line}\n\n"
-        "Requirements:\n"
-        "1. Write natural, plainspoken, emotionally grounded narration that a regular viewer easily understands.\n"
-        "2. Build a complete story arc across story_scenes: strong hook, everyday grounded setup, growing psychological tension, "
-        "clear turning point, and satisfying resolution. Avoid abrupt cliffhangers or unfinished '...' endings.\n"
-        "3. Every scene needs: sequential image filename ('scene_01.jpg', 'scene_02.jpg', ...), "
-        "a vivid vertical POV visual prompt describing mood/lighting/framing (no on-screen text), and full narration ending with '.', '!', or '?'.\n"
-        "4. Write a clear, understandable 'moral' field expressing the real human lesson of the story—spoken AFTER the story ends and BEFORE the CTA.\n"
-        "5. Write a short, natural 'cta' field spoken at the very end, AFTER the moral.\n"
-        "6. Do not put CTA phrases ('subscribe', 'follow for') inside story_scenes or moral, and include no placeholders or [TODO] notes.\n"
-        "7. Return strictly valid JSON matching the requested schema."
+        "Strict Non-Negotiable Rules:\n"
+        "1. Zero AI cliches, zero throat-clearing, zero boring intros. Start immediately with a razor-sharp 'hook' "
+        "(1-2 punchy sentences that call out a real human blind spot or power dynamic).\n"
+        "2. Provide 'hook_prompt' describing an arresting opening camera angle, lighting contrast, and focal subject (no text).\n"
+        "3. Every single scene in story_scenes must sustain retention—open with a micro-hook or tension shift, vary camera angles "
+        "(close-up, over-the-shoulder, low angle, wide architectural contrast), and avoid filler.\n"
+        "4. Every scene needs: sequential image filename ('scene_01.jpg', 'scene_02.jpg', ...), "
+        "a vivid vertical visual prompt with explicit camera angle/framing (no on-screen text), and narration ending with '.', '!', or '?'.\n"
+        "5. Write a sharp, non-generic 'moral' spoken AFTER the story and BEFORE the CTA.\n"
+        "6. Write a concise, natural 'cta' spoken at the very end, AFTER the moral.\n"
+        "7. No placeholders, no [TODO] notes, no 'subscribe'/'follow for' inside story_scenes or moral.\n"
+        "8. Return strictly valid JSON matching the requested schema."
     )
 
     client = genai.Client(api_key=api_key)
@@ -443,6 +457,8 @@ def validate_episode(episode: dict) -> tuple[list[dict], list[str]]:
         raise ValueError("Episode root must be a JSON object.")
 
     title = str(episode.get("title") or "").strip()
+    hook = str(episode.get("hook") or "").strip()
+    hook_prompt = str(episode.get("hook_prompt") or "").strip()
     scenes = episode.get("story_scenes")
     moral = str(episode.get("moral") or "").strip()
     cta = str(episode.get("cta") or "").strip()
@@ -458,6 +474,31 @@ def validate_episode(episode: dict) -> tuple[list[dict], list[str]]:
 
     warnings: list[str] = []
     segments: list[dict] = []
+
+    if hook:
+        if len(hook.split()) < 4:
+            raise ValueError("Script check failed: 'hook' is too short.")
+        if not has_complete_ending(hook):
+            raise ValueError("Script check failed: 'hook' does not end with a complete sentence.")
+        hook_marker = find_draft_marker(hook)
+        if hook_marker:
+            raise ValueError(f"Script check failed: 'hook' contains draft marker '{hook_marker}'.")
+        first_img = "scene_01.jpg"
+        if isinstance(scenes, list) and scenes and isinstance(scenes[0], dict):
+            first_img = validate_safe_filename(
+                str(scenes[0].get("image") or "scene_01.jpg"),
+                "story_scenes[1].image",
+            )
+        segments.append(
+            {
+                "kind": "hook",
+                "label": "hook_00",
+                "text": hook,
+                "image": first_img,
+                "prompt": hook_prompt
+                or "Extreme close-up dramatic portrait silhouette in warm amber rim light, instant tension",
+            }
+        )
 
     for idx, scene in enumerate(scenes, start=1):
         if not isinstance(scene, dict):
@@ -840,7 +881,28 @@ async def generate_voice_wav(
         )
         wav_chunks.append(chunk_wav)
 
-    if len(wav_chunks) == 1:
+    pad_wav = TEMP_DIR / f"{temp_prefix}_pad.wav"
+    run_subprocess(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"anullsrc=r={AUDIO_SAMPLE_RATE}:cl=stereo",
+            "-t",
+            str(SCENE_PAUSE_SECONDS),
+            "-c:a",
+            "pcm_s16le",
+            str(pad_wav),
+        ]
+    )
+    padded_chunks: list[Path] = []
+    for w_path in wav_chunks:
+        padded_chunks.append(w_path)
+        padded_chunks.append(pad_wav)
+    wav_chunks = padded_chunks
+    if False and len(wav_chunks) == 1:
         shutil.move(str(wav_chunks[0]), str(out_wav))
         return out_wav
 
@@ -883,18 +945,62 @@ def get_media_duration(media_path: Path) -> float:
     return value
 
 
-def render_scene_clip(image_path: Path, audio_wav: Path, out_mp4: Path, duration: float) -> None:
+def render_scene_clip(
+    image_path: Path,
+    audio_wav: Path,
+    out_mp4: Path,
+    duration: float,
+    scene_index: int = 1,
+    kind: str = "story",
+) -> None:
     total_frames = max(2, math.ceil(duration * FPS) + 1)
-    zoom_step = 0.10 / max(total_frames - 1, 1)
-    z_expr = f"min(1.0+on*{zoom_step:.10f},1.10)"
+    denom = max(total_frames - 1, 1)
+
+    if kind == "hook":
+        peak = HOOK_ZOOM_PEAK
+        start_zoom = 1.04
+        z_expr = f"min({start_zoom}+on*{(peak - start_zoom) / denom:.10f},{peak})"
+        x_expr = "trunc((iw-iw/zoom)/2 + sin(on*0.08)*18)"
+        y_expr = "trunc((ih-ih/zoom)/2 - on*0.4)"
+    elif kind == "moral":
+        z_expr = f"max(1.12-on*{0.08 / denom:.10f},1.04)"
+        x_expr = "trunc(iw/2-(iw/zoom/2))"
+        y_expr = "trunc(ih/2-(ih/zoom/2))"
+    elif kind == "cta":
+        z_expr = "1.04"
+        x_expr = "trunc(iw/2-(iw/zoom/2))"
+        y_expr = "trunc(ih/2-(ih/zoom/2))"
+    else:
+        pattern = scene_index % 4
+        if pattern == 0:
+            z_expr = f"min(1.0+on*{(STORY_ZOOM_PEAK - 1.0) / denom:.10f},{STORY_ZOOM_PEAK})"
+            x_expr = "trunc(iw*0.18 + on*0.6)"
+            y_expr = "trunc(ih/2-(ih/zoom/2))"
+        elif pattern == 1:
+            z_expr = f"min(1.02+on*{(STORY_ZOOM_PEAK - 1.02) / denom:.10f},{STORY_ZOOM_PEAK})"
+            x_expr = "trunc(iw*0.82 - iw/zoom - on*0.6)"
+            y_expr = "trunc(ih*0.28)"
+        elif pattern == 2:
+            z_expr = f"max({STORY_ZOOM_PEAK}-on*0.09,1.03)"
+            x_expr = "trunc(iw/2-(iw/zoom/2) + cos(on*0.05)*22)"
+            y_expr = "trunc(ih*0.55 - ih/zoom/2)"
+        else:
+            z_expr = f"min(1.0+on*0.12/{denom:.10f},1.12)"
+            x_expr = "trunc(iw/2-(iw/zoom/2))"
+            y_expr = "trunc(ih*0.72 - ih/zoom)"
+
+    grade = "eq=contrast=1.08:brightness=-0.02:saturation=1.06,vignette=PI/6,noise=alls=4:allf=t"
+    if kind == "cta":
+        grade = f"{grade},fade=t=out:st={max(0.0, duration - 0.8):.2f}:d=0.8"
 
     vf = (
         f"scale={WIDTH * 2}:{HEIGHT * 2}:force_original_aspect_ratio=increase,"
         f"crop={WIDTH * 2}:{HEIGHT * 2},"
         f"setsar=1,"
         f"zoompan=z='{z_expr}':d={total_frames}:"
-        f"x='trunc(iw/2-(iw/zoom/2))':y='trunc(ih/2-(ih/zoom/2))':"
+        f"x='{x_expr}':y='{y_expr}':"
         f"s={WIDTH}x{HEIGHT}:fps={FPS},"
+        f"{grade},"
         f"format=yuv420p"
     )
 
@@ -1044,7 +1150,8 @@ async def main() -> None:
             image_source = "cloudflare_reused"
         elif found_image is None:
             gen_path = GENERATED_IMAGES_DIR / f"{Path(seg['image']).stem}.jpg"
-            full_prompt = f"{seg['prompt']}{style_suffix}" if seg["prompt"] else f"Moody editorial psychology scene{style_suffix}"
+            active_suffix = DEFAULT_HOOK_STYLE_SUFFIX if seg["kind"] == "hook" else style_suffix
+            full_prompt = f"{seg['prompt']}{active_suffix}" if seg["prompt"] else f"Moody editorial psychology scene{active_suffix}"
             if generate_image_cloudflare(full_prompt, gen_path):
                 found_image = gen_path
                 generated_cache[seg["image"]] = gen_path
@@ -1067,7 +1174,7 @@ async def main() -> None:
                 f"Duration cap exceeded at {seg['label']}: {running_seconds / 60:.2f} min"
             )
 
-        render_scene_clip(found_image, wav_path, clip_path, seg_duration)
+        render_scene_clip(found_image, wav_path, clip_path, seg_duration, scene_index=idx, kind=seg["kind"])
         clips.append(clip_path)
 
         segment_logs.append(
