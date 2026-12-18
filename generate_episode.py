@@ -35,10 +35,9 @@ CF_MAX_PROMPT_CHARS = 2048
 CF_RETRIES = 3
 
 DEFAULT_STYLE_SUFFIX = (
-    ", cinematic psychological sci-fi thriller, 35mm anamorphic lens, "
-    "cold desaturated teal and slate lighting, heavy shadows, subtle film grain, "
-    "moody atmospheric fog, eerie symmetry, photorealistic, vertical 9:16 composition, "
-    "no text, no watermarks"
+    ", moody editorial psychology short film, 35mm lens, warm amber and dark slate contrast, "
+    "soft shadows, subtle film grain, quiet architectural framing, solitary human silhouette, "
+    "photorealistic, vertical 9:16 composition, no text, no watermarks"
 )
 
 # Duration is unrestricted (None) so scripts and voiceovers can pass 20 minutes.
@@ -195,7 +194,7 @@ def split_story_into_scenes(story_text: str) -> list[dict]:
         scenes.append(
             {
                 "image": f"scene_{idx:02d}.jpg",
-                "prompt": f"Moody first-person psychological sci-fi thriller shot evoking: {snippet}",
+                "prompt": f"Moody editorial psychology shot evoking social tension and reflection: {snippet}",
                 "narration": normalized,
             }
         )
@@ -260,7 +259,7 @@ def parse_custom_script_text(raw_text: str, fallback_title: str = "") -> dict:
         content_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
         sections[label] = text[content_start:content_end].strip()
 
-    title = sections.get("TITLE") or fallback_title.strip() or "Untitled Psychological Sci-Fi Episode"
+    title = sections.get("TITLE") or fallback_title.strip() or "Untitled Psychology Episode"
     story = sections.get("STORY") or preamble
     if not story:
         raise ValueError("Script check failed: story body is empty.")
@@ -373,8 +372,8 @@ def generate_episode_with_gemini(
         )
 
     base_prompt = (
-        "You are writing a complete, human-sounding psychological sci-fi thriller narrated short film script "
-        "designed for vertical first-person POV storytelling (no lip-sync dialogue required).\n\n"
+        "You are writing a complete, human-sounding psychology and social dynamics narrated short film script "
+        "designed for vertical storytelling (no lip-sync dialogue required).\n\n"
         f"Concept / Title: {idea}\n"
         f"{pacing_line}\n\n"
         "Requirements:\n"
@@ -1045,7 +1044,7 @@ async def main() -> None:
             image_source = "cloudflare_reused"
         elif found_image is None:
             gen_path = GENERATED_IMAGES_DIR / f"{Path(seg['image']).stem}.jpg"
-            full_prompt = f"{seg['prompt']}{style_suffix}" if seg["prompt"] else f"Atmospheric psychological sci-fi scene{style_suffix}"
+            full_prompt = f"{seg['prompt']}{style_suffix}" if seg["prompt"] else f"Moody editorial psychology scene{style_suffix}"
             if generate_image_cloudflare(full_prompt, gen_path):
                 found_image = gen_path
                 generated_cache[seg["image"]] = gen_path
